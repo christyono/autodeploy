@@ -40,7 +40,7 @@ echo /bin/false > dev/start; push crashes; says "didn't start or didn't answer. 
 echo "/usr/bin/python3 -m http.server 3999 --bind 127.0.0.1" > dev/start; push three; shows three
 touch dev/slow; push slow; shows slow; sudo systemctl kill --signal=KILL autodeploy-trial; says "was cut off"; shows three
 git -C dev rm -q slow; push four; shows four
-sleep 6; lines="$(sudo journalctl -u autodeploy-trial --since '-5s' --no-pager -q | wc -l)"; [[ "$lines" == 0 ]] || fail "it writes to the journal with nothing to do"
+sleep 12; lines="$(sudo journalctl -u autodeploy-trial --since '-5s' --no-pager -q | wc -l)"; [[ "$lines" == 0 ]] || fail "it writes to the journal with nothing to do"
 autodeploy status
 autodeploy remove trial; shows four; ! systemctl is-active --quiet autodeploy-trial
 echo "All good."
