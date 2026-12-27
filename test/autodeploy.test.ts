@@ -31,7 +31,7 @@ async function site() {
   const read = (f: string) => readFileSync(at(f), "utf8").trim();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status: read("running").includes("broken") ? 500 : 200 }) });
   cleanup.push(() => { server.stop(true); rmSync(box, { recursive: true, force: true }); });
-  const env = { PATH: process.env.PATH!, HOME: box, GIT_CONFIG_NOSYSTEM: "1", AUTODEPLOY_STATE: at("state"), AUTODEPLOY_NO_SERVICE: "1", AUTODEPLOY_WAIT: "1", AUTODEPLOY_SETTLE: "0" };
+  const env = { PATH: process.env.PATH!, HOME: box, GIT_CONFIG_NOSYSTEM: "1", AUTODEPLOY_STATE: at("state"), AUTODEPLOY_NO_SERVICE: "1", AUTODEPLOY_WAIT: "1", AUTODEPLOY_SETTLE: "0", AUTODEPLOY_PAUSE: "0" };
   const sh = async (cmd: string, cwd = box) => {
     const p = Bun.spawn(["bash", "-c", cmd], { cwd, env, stdout: "pipe", stderr: "pipe" });
     const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);

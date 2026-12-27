@@ -36,6 +36,7 @@ lock() { if command -v flock >/dev/null; then exec 9>"$here/lock"; flock "$@" 9;
 # Reads one setting. The file is bash, so a setting can look up a port or an address on this machine.
 setting() { # <file> <name>
   ( cd "$dir"; unset name folder test backup install health database; set +eu
+    # shellcheck source=/dev/null
     . "$1" >/dev/null 2>&1
     printf '%s' "${!2:-}" )
 }
@@ -88,13 +89,16 @@ failed() { # <commit> <count it as this many tries> <what happened>
 }
 given_up() { local commit count; [[ -f "$here/failed" ]] && read -r commit count < "$here/failed" && [[ "$commit" == "$1" ]] && (( count >= tries )); }
 
+put_back() { git reset --quiet --hard "$1" >> "$here/log" 2>&1 && step "$dir" "$here/old.conf" install 20m && healthy "$here/old.conf"; }
+
 # Puts the previous version back. Leaves what happened in $outcome.
 go_back() { # <previous commit> <fingerprint of the tables before>
   local after
   printf '\n== Putting %s back\n' "$(short "$1")" >> "$here/log"
   outcome="The previous version is back: $(short "$1")."
   # There were no changes to tracked files before the update started, so all this can undo is the update's own.
-  if ! { git reset --quiet --hard "$1" >> "$here/log" 2>&1 && step "$dir" "$here/old.conf" install 20m && healthy "$here/old.conf"; }; then
+  # Twice, because systemd refuses to start a service for ten seconds after it has crashed five times in a row.
+  if ! put_back "$1" && { sleep "${AUTODEPLOY_PAUSE:-12}"; ! put_back "$1"; }; then
     outcome="THE SITE MAY BE DOWN: putting back $(short "$1") didn't work either."
   fi
   after="$(tables "$here/old.conf")"
