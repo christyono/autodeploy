@@ -246,7 +246,7 @@ status() {
     if [[ -f "$here/switching" ]]; then echo "  An update is being installed right now."; fi
     if [[ -f "$here/offline" ]]; then bad=1; echo "  PROBLEM: can't reach GitHub since $(cat "$here/offline"). $(head -1 "$here/fetch")"; fi
     if [[ -f "$here/problem" ]]; then bad=1; echo "  PROBLEM: $(cat "$here/problem")"; echo "  Details: autodeploy log $site"; fi
-    if [[ -d /run/systemd/system ]] && ! systemctl is-active --quiet "autodeploy-$site"; then bad=1; echo "  PROBLEM: it isn't looking for updates. Start it: sudo systemctl start autodeploy-$site"; fi
+    if [[ -z "${AUTODEPLOY_NO_SERVICE:-}" ]] && ! systemctl is-active --quiet "autodeploy-$site"; then bad=1; echo "  PROBLEM: it isn't looking for updates. Start it: sudo systemctl start autodeploy-$site"; fi
   done
   [[ -n "$any" ]] || echo "No sites yet. Add one: autodeploy add <folder>"
   return "$bad"
