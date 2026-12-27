@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Keeps sites on this machine on the newest version of their git branch.
+# Once a minute, for each site: is there a new commit? Test it in a separate copy, back up, install it, and check that
+# the site answers. If it doesn't, put the previous version back and leave that commit alone.
+# README.md explains the settings file each site needs, autodeploy.conf.
+set -euo pipefail
+
+sites="${AUTODEPLOY_STATE:-$HOME/.local/state/autodeploy}" # one folder per site, with what is known about it
+tries=3 # for anything that fails before the site is touched, because the network or a shaky test may be to blame
+
+usage() {
+  cat <<'TEXT'
+autodeploy add <folder>     Keep the site in this git folder up to date with its branch
+autodeploy status           What is live, and what was skipped and why
+autodeploy log <site>       Everything the last update printed
+autodeploy retry <site>     Try a skipped commit again
+autodeploy remove <site>    Stop updating a site. The site itself keeps running
+autodeploy update           Get the newest version of autodeploy itself
+TEXT
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+as_root() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
+limit() { if command -v timeout >/dev/null; then timeout --kill-after=10 "$@"; else shift; "$@"; fi; }
+short() { git -C "$dir" log -1 --format='%h, %s' "$1" 2>/dev/null || echo "$1"; }
+
+open_site() {
+  site="${1:-}"; here="$sites/$site"
+  [[ -n "$site" && -f "$here/dir" ]] || die "There is no site called \"$site\". See: autodeploy status"
+  dir="$(cat "$here/dir")"
+}
+
+# One at a time. Released when this process ends.
+lock() { if command -v flock >/dev/null; then exec 9>"$here/lock"; flock "$@" 9; fi; }
+
+# Reads one setting. The file is bash, so a setting can look up a port or an address on this machine.
+setting() { # <file> <name>
+  ( cd "$dir"; unset name folder test backup install health database; set +eu
+    . "$1" >/dev/null 2>&1
+    printf '%s' "${!2:-}" )
+}
+
+# Runs one of the site's own commands, in the site's folder inside $1. What it prints goes to the log.
+step() { # <checkout> <settings> <name> <time limit>
+  local command; command="$(setting "$2" "$3")"
+  [[ -n "$command" ]] || return 0
+  printf '\n== %s: %s\n' "$3" "$command" >> "$here/log"
+  ( cd "$1/$(setting "$2" folder)" && limit "$4" bash -o pipefail -c "$command" ) >> "$here/log" 2>&1 </dev/null 9>&-
+}
+
+# Answers twice, a few seconds apart, so a site that starts and then falls over doesn't pass.
+healthy() { # <settings>
+  local url end; url="$(setting "$1" health)"; end=$((SECONDS + ${AUTODEPLOY_WAIT:-60}))
+  printf '\n== health: %s\n' "$url" >> "$here/log"
+  while ! curl -fsS --max-time 5 -o /dev/null "$url" 2>> "$here/log"; do
+    (( SECONDS < end )) || return 1
+    sleep 1
+  done
+  sleep "${AUTODEPLOY_SETTLE:-4}"
+  curl -fsS --max-time 5 -o /dev/null "$url" 2>> "$here/log"
+}
+
+# A fingerprint of the database's tables, to tell whether a failed version changed them. Empty if there's no telling.
+tables() { # <settings>
+  local file; file="$(setting "$1" database)"
+  [[ -n "$file" ]] || return 0
+  ( cd "$dir/$(setting "$1" folder)" && python3 - "$file" <<'PY'
+import hashlib, os, sqlite3, sys, urllib.parse
+db = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(sys.argv[1])) + "?mode=ro", uri=True, timeout=5)
+rows = db.execute("select type, name, sql from sqlite_master order by type, name").fetchall()
+print(hashlib.sha256(repr(rows).encode()).hexdigest())
+PY
+  ) 2>> "$here/log" || true
+}
+
+problem() { printf '%s\n' "$*" > "$here/problem"; }
+# Says something once, not every minute.
+stuck() { if [[ "$(cat "$here/problem" 2>/dev/null)" != "$*" ]]; then problem "$*"; printf '%s\n' "$*"; fi; }
+
+# Counts a failed try. After the last one, the commit is left alone until there is a newer one.
+failed() { # <commit> <count it as this many tries> <what happened>
+  local commit="" count=0
+  if [[ -f "$here/failed" ]]; then read -r commit count < "$here/failed"; fi
+  [[ "$commit" == "$1" ]] || count=0
+  count=$((count + $2)); echo "$1 $count" > "$here/failed"
+  if (( count < tries )); then problem "$3 Trying again in a minute."; else problem "$3 Skipped until there is a newer commit. To try it again: autodeploy retry $site"; fi
+  cat "$here/problem"
+}
+given_up() { local commit count; [[ -f "$here/failed" ]] && read -r commit count < "$here/failed" && [[ "$commit" == "$1" ]] && (( count >= tries )); }
+
+# Puts the previous version back. Leaves what happened in $outcome.
+go_back() { # <previous commit> <fingerprint of the tables before>
+  local after
+  printf '\n== Putting %s back\n' "$(short "$1")" >> "$here/log"
+  outcome="The previous version is back: $(short "$1")."
+  # There were no changes to tracked files before the update started, so all this can undo is the update's own.
+  if ! { git reset --quiet --hard "$1" >> "$here/log" 2>&1 && step "$dir" "$here/old.conf" install 20m && healthy "$here/old.conf"; }; then
+    outcome="THE SITE MAY BE DOWN: putting back $(short "$1") didn't work either."
+  fi
+  after="$(tables "$here/old.conf")"
+  if [[ -n "$2" && -n "$after" && "$2" != "$after" ]]; then
+    outcome="$outcome The failed version changed the database's tables, and that was not undone. Check that the site works. There is a copy from just before."
+  fi
+  rm -f "$here/switching"
+}
+
+# One look for a new version, and the update if there is one.
+run() {
+  local branch new live before outcome
+  open_site "${1:-}"; lock -n || return 0
+  cd "$dir"
+
+  # The machine was switched off, or this was stopped, halfway through an update.
+  if [[ -f "$here/switching" ]]; then
+    read -r live new before < "$here/switching"
+    go_back "$live" "${before:-}"
+    failed "$new" 1 "The update to $(short "$new") was cut off. $outcome"
+    return 1
+  fi
+
+  branch="$(git symbolic-ref --quiet --short HEAD)" || { stuck "$dir isn't on a branch, so there is nothing to follow. Run there: git checkout main"; return 1; }
+  if ! limit 2m git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2> "$here/fetch"; then
+    if [[ ! -f "$here/offline" ]]; then date '+%Y-%m-%d %H:%M' > "$here/offline"; echo "Can't get $branch from GitHub:"; cat "$here/fetch"; fi
+    return 1
+  fi
+  rm -f "$here/offline"; touch "$here/checked"
+  new="$(git rev-parse "refs/remotes/origin/$branch")"; live="$(cat "$here/live")"
+  if [[ "$new" == "$live" ]]; then rm -f "$here/problem" "$here/failed"; return 0; fi
+  if given_up "$new"; then return 0; fi
+
+  if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then stuck "Files in $dir were changed on this machine, so updates are on hold. See them: git -C $dir status"; return 1; fi
+  if ! git merge-base --is-ancestor HEAD "$new"; then stuck "$dir has commits that aren't on GitHub's $branch, so updates are on hold. Push them, or see them: git -C $dir log origin/$branch..HEAD"; return 1; fi
+  if ! git show "$new:autodeploy.conf" > "$here/new.conf" 2>/dev/null; then stuck "There is no autodeploy.conf on $branch, so updates are on hold."; return 1; fi
+  # Going back uses the settings that belong to the version going back to.
+  git show "$live:autodeploy.conf" > "$here/old.conf" 2>/dev/null || cp "$here/new.conf" "$here/old.conf"
+
+  echo "New version: $(short "$new")"
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M')" "$(short "$new")" > "$here/log"
+
+  local wrong; wrong="$(check_settings "$here/new.conf")"
+  if [[ -n "$wrong" ]]; then failed "$new" "$tries" "$(short "$new") was not installed: $wrong"; return 1; fi
+
+  # In a copy of its own, because the site may be reading its files from the folder it runs in.
+  clear_copy
+  local tested=1
+  if ! git worktree add --quiet --detach "$here/copy" "$new" >> "$here/log" 2>&1 || ! step "$here/copy" "$here/new.conf" test 20m; then tested=""; fi
+  clear_copy
+  if [[ -z "$tested" ]]; then failed "$new" 1 "$(short "$new") was not installed, because its tests failed."; return 1; fi
+
+  if ! step "$dir" "$here/old.conf" backup 20m; then failed "$new" 1 "$(short "$new") was not installed, because the backup failed."; return 1; fi
+
+  before="$(tables "$here/old.conf")"
+  echo "$live $new $before" > "$here/switching"
+  if git merge --quiet --ff-only "$new" >> "$here/log" 2>&1 && step "$dir" "$here/new.conf" install 20m && healthy "$here/new.conf"; then
+    echo "$new" > "$here/live"
+    rm -f "$here/switching" "$here/problem" "$here/failed"
+    echo "Live: $(short "$new")"
+    return 0
+  fi
+  go_back "$live" "$before"
+  failed "$new" "$tries" "$(short "$new") didn't start or didn't answer. $outcome"
+  return 1
+}
+
+clear_copy() { git worktree remove --force "$here/copy" >/dev/null 2>&1 || rm -rf "$here/copy"; git worktree prune; }
+
+# Prints what is wrong with a settings file, if anything.
+check_settings() { # <file>
+  local key wrong
+  if ! wrong="$(bash -n "$1" 2>&1)"; then echo "autodeploy.conf isn't valid bash: $wrong"; return 0; fi
+  for key in name install health; do if [[ -z "$(setting "$1" "$key")" ]]; then echo "autodeploy.conf has no $key."; return 0; fi; done
+  if [[ ! "$(setting "$1" name)" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then echo "The name in autodeploy.conf can only have small letters, numbers and dashes."; fi
+}
+
+watch() {
+  open_site "${1:-}"
+  # A new process each time, so an update of autodeploy itself is picked up.
+  while true; do "$self" run "$site" || true; sleep "${AUTODEPLOY_EVERY:-60}"; done
+}
+
+add() {
+  local wrong conf branch
+  [[ -n "${1:-}" ]] || die "Usage: autodeploy add <folder>"
+  dir="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || die "$1 isn't a git folder."
+  [[ -O "$dir" ]] || die "$dir belongs to another user. Run this as that user, without sudo."
+  branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD)" || die "$dir isn't on a branch. Run there: git checkout main"
+  git -C "$dir" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || die "GitHub didn't let this machine in, or can't be reached. It needs a deploy key for this repository."
+
+  # The settings may be on GitHub already, and not here yet.
+  conf="$(mktemp)"; trap "rm -f '$conf'" EXIT
+  git -C "$dir" show "origin/$branch:autodeploy.conf" > "$conf" 2>/dev/null || die "There is no autodeploy.conf on $branch. Add one and push it first. README.md shows how."
+  wrong="$(check_settings "$conf")"; [[ -z "$wrong" ]] || die "$wrong"
+  site="$(setting "$conf" name)"; here="$sites/$site"
+  if [[ -f "$here/dir" && "$(cat "$here/dir")" != "$dir" ]]; then die "There already is a site called $site, in $(cat "$here/dir")."; fi
+
+  git -C "$dir" merge-base --is-ancestor HEAD "origin/$branch" || die "$dir has commits that aren't on GitHub. Push them first, then run this again. See them: git -C $dir log origin/$branch..HEAD"
+  [[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]] || die "Files in $dir were changed on this machine. Undo or push those changes first. See them: git -C $dir status"
+  curl -fsS --max-time 10 -o /dev/null "$(setting "$conf" health)" || die "The site doesn't answer at $(setting "$conf" health). Get it running first, so there is a good version to go back to."
+
+  if [[ -z "${AUTODEPLOY_NO_SERVICE:-}" ]]; then
+    [[ -d /run/systemd/system ]] || die "This needs a Linux machine with systemd."
+    # Nobody is there to type a password when an update comes in. -k forgets one typed a moment ago.
+    if [[ "$(id -u)" != 0 ]]; then sudo -k; sudo -n true 2>/dev/null || die "Updates run on their own, so sudo has to work without a password for $(id -un)."; fi
+  fi
+
+  mkdir -p "$here"; chmod 700 "$sites" "$here"
+  echo "$dir" > "$here/dir"
+  if [[ ! -f "$here/live" ]]; then git -C "$dir" rev-parse HEAD > "$here/live"; fi
+  if [[ -n "${AUTODEPLOY_NO_SERVICE:-}" ]]; then return 0; fi
+
+  as_root tee "/etc/systemd/system/autodeploy-$site.service" >/dev/null <<UNIT
+[Unit]
+Description=Keeps $site on the newest version
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$(id -un)
+Environment="PATH=${PATH//%/%%}"
+ExecStart="$self" watch $site
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if [[ "$self" != /usr/local/bin/autodeploy ]]; then as_root ln -sf "$self" /usr/local/bin/autodeploy; fi
+  as_root systemctl daemon-reload
+  as_root systemctl enable --quiet "autodeploy-$site"
+  as_root systemctl restart "autodeploy-$site"
+  echo "Done. From now on, a push to $branch is live here a minute or two later, if its tests pass."
+  echo "To see how it's going: autodeploy status"
+}
+
+status() {
+  local folder any="" bad=0
+  for folder in "$sites"/*/; do
+    [[ -f "$folder/dir" ]] || continue
+    any=1; open_site "$(basename "$folder")"
+    printf '%s\n  Live:    %s\n' "$site" "$(short "$(cat "$here/live")")"
+    if [[ -f "$here/checked" ]]; then printf '  Checked: %s\n' "$(date -r "$here/checked" '+%Y-%m-%d %H:%M')"; fi
+    if [[ -f "$here/switching" ]]; then echo "  An update is being installed right now."; fi
+    if [[ -f "$here/offline" ]]; then bad=1; echo "  PROBLEM: can't reach GitHub since $(cat "$here/offline"). $(head -1 "$here/fetch")"; fi
+    if [[ -f "$here/problem" ]]; then bad=1; echo "  PROBLEM: $(cat "$here/problem")"; echo "  Details: autodeploy log $site"; fi
+    if [[ -d /run/systemd/system ]] && ! systemctl is-active --quiet "autodeploy-$site"; then bad=1; echo "  PROBLEM: it isn't looking for updates. Start it: sudo systemctl start autodeploy-$site"; fi
+  done
+  [[ -n "$any" ]] || echo "No sites yet. Add one: autodeploy add <folder>"
+  return "$bad"
+}
+
+main() {
+  local command="${1:-}"; [[ $# == 0 ]] || shift
+  self="$(readlink -f "${BASH_SOURCE[0]}")"
+  case "$command" in
+    add|run|watch|status) "$command" "$@" ;;
+    log) open_site "${1:-}"; cat "$here/log" 2>/dev/null || echo "Nothing has been updated yet." ;;
+    retry) open_site "${1:-}"; rm -f "$here/failed" "$here/problem"; echo "It is tried again within a minute." ;;
+    remove)
+      open_site "${1:-}"
+      lock # waits for an update that is under way
+      if [[ -f "/etc/systemd/system/autodeploy-$site.service" ]]; then
+        as_root systemctl disable --quiet --now "autodeploy-$site"
+        as_root rm -f "/etc/systemd/system/autodeploy-$site.service"; as_root systemctl daemon-reload
+      fi
+      rm -rf "$here"; echo "$site isn't updated any more. The site itself still runs." ;;
+    update) git -C "$(dirname "$self")" pull --quiet --ff-only && echo "autodeploy is on $(git -C "$(dirname "$self")" log -1 --format='%h, %s')" ;;
+    ""|help|-h|--help) usage ;;
+    *) usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"; exit # read whole before it starts, because an update can replace this file
