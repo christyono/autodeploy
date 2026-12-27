@@ -28,7 +28,7 @@ INSTALL
 mkdir dev/page; echo ok > dev/page/healthz; echo "/usr/bin/python3 -m http.server 3999 --bind 127.0.0.1" > dev/start
 push() { echo "$1" > dev/page/index.html; git -C dev add -A; git -C dev commit -qm "$1"; git -C dev push -q origin main; echo "pushed: $1"; }
 shows() { for _ in $(seq 60); do [[ "$(curl -fs http://127.0.0.1:3999/ || true)" == "$1" ]] && { echo "live: $1"; return 0; }; sleep 1; done; fail "expected $1"; }
-says() { for _ in $(seq 120); do if autodeploy status | grep -q "$1"; then echo "status: $1"; return 0; fi; sleep 1; done; fail "expected status: $1"; }
+says() { for _ in $(seq 120); do if [[ "$(autodeploy status || true)" == *"$1"* ]]; then echo "status: $1"; return 0; fi; sleep 1; done; fail "expected status: $1"; }
 fail() { echo "FAILED: $1"; autodeploy status || true; autodeploy log trial || true; sudo journalctl -u autodeploy-trial -u trial -n 60 --no-pager; exit 1; }
 
 push one; git clone -q origin.git live; (cd live && bash install.sh); shows one

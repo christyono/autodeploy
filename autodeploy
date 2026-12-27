@@ -183,7 +183,7 @@ watch() {
 }
 
 add() {
-  local wrong conf branch
+  local wrong branch
   [[ -n "${1:-}" ]] || die "Usage: autodeploy add <folder>"
   dir="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || die "$1 isn't a git folder."
   [[ -O "$dir" ]] || die "$dir belongs to another user. Run this as that user, without sudo."
@@ -191,7 +191,7 @@ add() {
   git -C "$dir" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || die "GitHub didn't let this machine in, or can't be reached. It needs a deploy key for this repository."
 
   # The settings may be on GitHub already, and not here yet.
-  conf="$(mktemp)"; trap "rm -f '$conf'" EXIT
+  conf="$(mktemp)"; trap 'rm -f "$conf"' EXIT # not local, because this runs after the function has ended
   git -C "$dir" show "origin/$branch:autodeploy.conf" > "$conf" 2>/dev/null || die "There is no autodeploy.conf on $branch. Add one and push it first. README.md shows how."
   wrong="$(check_settings "$conf")"; [[ -z "$wrong" ]] || die "$wrong"
   site="$(setting "$conf" name)"; here="$sites/$site"
