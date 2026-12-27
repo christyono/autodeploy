@@ -129,7 +129,7 @@ run() {
   fi
   rm -f "$here/offline"; touch "$here/checked"
   new="$(git rev-parse "refs/remotes/origin/$branch")"; live="$(cat "$here/live")"
-  if [[ "$new" == "$live" ]]; then rm -f "$here/problem" "$here/failed"; return 0; fi
+  if [[ "$new" == "$live" && ! -f "$here/first" ]]; then rm -f "$here/problem" "$here/failed"; return 0; fi
   if given_up "$new"; then return 0; fi
 
   if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then stuck "Files in $dir were changed on this machine, so updates are on hold. See them: git -C $dir status"; return 1; fi
@@ -157,7 +157,7 @@ run() {
   echo "$live $new $before" > "$here/switching"
   if git merge --quiet --ff-only "$new" >> "$here/log" 2>&1 && step "$dir" "$here/new.conf" install 20m && healthy "$here/new.conf"; then
     echo "$new" > "$here/live"
-    rm -f "$here/switching" "$here/problem" "$here/failed"
+    rm -f "$here/switching" "$here/problem" "$here/failed" "$here/first"
     echo "Live: $(short "$new")"
     return 0
   fi
@@ -209,7 +209,8 @@ add() {
 
   mkdir -p "$here"; chmod 700 "$sites" "$here"
   echo "$dir" > "$here/dir"
-  if [[ ! -f "$here/live" ]]; then git -C "$dir" rev-parse HEAD > "$here/live"; fi
+  # What runs may be older than what is in the folder. So the first time, it's all done once even if there is nothing new.
+  if [[ ! -f "$here/live" ]]; then touch "$here/first"; git -C "$dir" rev-parse HEAD > "$here/live"; fi
   if [[ -n "${AUTODEPLOY_NO_SERVICE:-}" ]]; then return 0; fi
 
   as_root tee "/etc/systemd/system/autodeploy-$site.service" >/dev/null <<UNIT
@@ -232,7 +233,7 @@ UNIT
   as_root systemctl daemon-reload
   as_root systemctl enable --quiet "autodeploy-$site"
   as_root systemctl restart "autodeploy-$site"
-  echo "Done. From now on, a push to $branch is live here a minute or two later, if its tests pass."
+  echo "Done. It installs the newest version now, to check that every step works here. After that, each push to $branch goes live by itself, if its tests pass."
   echo "To see how it's going: autodeploy status"
 }
 
@@ -241,7 +242,7 @@ status() {
   for folder in "$sites"/*/; do
     [[ -f "$folder/dir" ]] || continue
     any=1; open_site "$(basename "$folder")"
-    printf '%s\n  Live:    %s\n' "$site" "$(short "$(cat "$here/live")")"
+    printf '%s\n  Live:    %s\n' "$site" "$(if [[ -f "$here/first" ]]; then echo "not known until the first install is done"; else short "$(cat "$here/live")"; fi)"
     if [[ -f "$here/checked" ]]; then printf '  Checked: %s\n' "$(date -r "$here/checked" '+%Y-%m-%d %H:%M')"; fi
     if [[ -f "$here/switching" ]]; then echo "  An update is being installed right now."; fi
     if [[ -f "$here/offline" ]]; then bad=1; echo "  PROBLEM: can't reach GitHub since $(cat "$here/offline"). $(head -1 "$here/fetch")"; fi

@@ -49,12 +49,17 @@ async function site() {
   const one = await push("one");
   await must("git clone -q origin.git live && cp live/app/app.txt running");
   const go = (args: string) => sh(`"${tool}" ${args}`), head = () => must("git rev-parse HEAD", at("live"));
-  return { at, read, sh, must, push, go, head, one, run: () => go("run site"), added: () => go("add live") };
+  return { at, read, sh, must, push, go, head, one, run: () => go("run site"), add: () => go("add live"),
+    /** Added, and past the first install. */
+    added: async () => { const r = await go("add live"); if (r.code) return r; const first = await go("run site"); rmSync(at("backup-one"), { force: true }); return first; } };
 }
 
 test.concurrent("a push is tested, backed up, installed and live, and then left alone", async () => {
   const s = await site();
-  expect(await s.added()).toMatchObject({ code: 0 });
+  // The process that runs may be older than the folder, so the first look installs it even though nothing is new.
+  writeFileSync(s.at("running"), "older"); expect(await s.add()).toMatchObject({ code: 0 });
+  expect((await s.go("status")).out).toContain("not known until");
+  expect((await s.run()).out).toContain("Live:"); expect(s.read("running")).toBe("one"); expect(s.read("backup-older")).toBe("older");
   expect(await s.run()).toEqual({ code: 0, out: "" });
   const two = await s.push("two"), r = await s.run();
   expect(r.code).toBe(0); expect(r.out).toContain("Live:");

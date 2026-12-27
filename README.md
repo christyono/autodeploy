@@ -26,7 +26,7 @@ Then once per site, for a site that is already installed and running from a git 
 ~/autodeploy/autodeploy add ~/my-site
 ```
 
-It follows the branch that folder is on. The folder has to be able to `git fetch` by itself, so a private repository needs a [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys). Read-only is enough.
+It installs the newest version once right away, to check that every step works on this server. After that it waits for pushes to the branch that folder is on. The folder has to be able to `git fetch` by itself, so a private repository needs a [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys). Read-only is enough.
 
 ## Add the settings to a site
 
