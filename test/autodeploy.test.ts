@@ -1,5 +1,5 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,7 +31,7 @@ async function site() {
   const read = (f: string) => readFileSync(at(f), "utf8").trim();
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status: read("running").includes("broken") ? 500 : 200 }) });
   cleanup.push(() => { server.stop(true); rmSync(box, { recursive: true, force: true }); });
-  const env = { PATH: process.env.PATH!, HOME: box, GIT_CONFIG_NOSYSTEM: "1", AUTODEPLOY_STATE: at("state"), AUTODEPLOY_NO_SERVICE: "1", AUTODEPLOY_WAIT: "1", AUTODEPLOY_SETTLE: "0", AUTODEPLOY_PAUSE: "0" };
+  const env = { PATH: `${at("bin")}:${process.env.PATH}`, HOME: box, GIT_CONFIG_NOSYSTEM: "1", AUTODEPLOY_STATE: at("state"), AUTODEPLOY_BACKUPS: at("copies"), AUTODEPLOY_NO_SERVICE: "1", AUTODEPLOY_WAIT: "1", AUTODEPLOY_SETTLE: "0", AUTODEPLOY_PAUSE: "0" };
   const sh = async (cmd: string, cwd = box) => {
     const p = Bun.spawn(["bash", "-c", cmd], { cwd, env, stdout: "pipe", stderr: "pipe" });
     const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
@@ -141,4 +141,36 @@ test.concurrent("won't add a site that is down or ahead of GitHub, and remove le
   await s.must("git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m mine", s.at("live")); expect((await s.added()).out).toContain("aren't on GitHub");
   await s.must("git reset -q --hard HEAD~1", s.at("live")); await s.added();
   expect((await s.go("remove site")).code).toBe(0); expect(s.read("running")).toBe("one"); expect((await s.go("status")).out).toContain("No sites yet"); expect((await s.go("run site")).code).toBe(1);
+});
+
+test.concurrent("settings kept on the machine work too, with a backup of its own that keeps five copies", async () => {
+  const s = await site(); await s.added();
+  await s.must("grep -v '^backup=' dev/autodeploy.conf > state/site/settings");
+  await s.push("two", "git rm -q --cached autodeploy.conf; rm autodeploy.conf"); expect((await s.run()).code).toBe(0); // backed up the old way, by the version that was live
+  await s.must("mkdir -p copies/site/2020-01-0{1,2,3,4,5}-000000");
+  await s.push("three"); expect((await s.run()).code).toBe(0); expect(s.read("running")).toBe("three");
+  const copies = readdirSync(s.at("copies/site")).sort(); expect(copies.length).toBe(5); expect(copies[0]).toBe("2020-01-02-000000");
+  expect(await s.must(`python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("select name from sqlite_master").fetchall())' copies/site/${copies[4]}/site.db`)).toContain("people");
+  // Without the database there is nothing to go back to, so nothing is updated.
+  await s.must("mv site.db away.db"); await s.push("four"); expect((await s.run()).out).toContain("the backup failed"); expect(s.read("running")).toBe("three");
+  await s.must("mv away.db site.db; rm state/site/settings"); expect((await s.run()).out).toContain("no autodeploy.conf");
+});
+
+test.concurrent("a machine GitHub doesn't know gets a key of its own, and says where to add it", async () => {
+  const s = await site(); mkdirSync(s.at("bin"));
+  const stub = (name: string, does: string) => { writeFileSync(s.at(`bin/${name}`), `#!/bin/bash\n${does}\n`); chmodSync(s.at(`bin/${name}`), 0o755); };
+  // ssh lets in whoever "GitHub" was told about. Fetching over https fails right away, without a network.
+  stub("ssh", `[ -e "${s.at("known")}" ] || exit 255; exec git upload-pack "${s.at("origin.git")}"`); stub("gh", "exit 1");
+  await s.must("git config http.proxy http://127.0.0.1:1 && git remote set-url origin https://github.com/someone/private.git", s.at("live"));
+  const no = await s.add(); expect(no.code).toBe(1); expect(no.out).toContain("https://github.com/someone/private/settings/keys/new");
+  const key = s.read(".ssh/autodeploy-someone-private.pub"); expect(key).toStartWith("ssh-ed25519 "); expect(no.out).toContain(key);
+  expect(await s.must("git remote get-url origin", s.at("live"))).toBe("https://github.com/someone/private.git");
+  writeFileSync(s.at("known"), ""); const yes = await s.add(); expect(yes).toMatchObject({ code: 0, out: expect.stringContaining("with its own key") }); expect(s.read(".ssh/autodeploy-someone-private.pub")).toBe(key);
+  await s.push("two"); expect((await s.run()).code).toBe(0); expect(s.read("running")).toBe("two");
+
+  // Signed in to gh, nobody has to do anything.
+  const g = await site(); mkdirSync(g.at("bin"));
+  for (const [name, does] of [["ssh", `[ -e "${g.at("known")}" ] || exit 255; exec git upload-pack "${g.at("origin.git")}"`], ["gh", `echo "$@" > "${g.at("known")}"`]] as const) { writeFileSync(g.at(`bin/${name}`), `#!/bin/bash\n${does}\n`); chmodSync(g.at(`bin/${name}`), 0o755); }
+  await g.must("git config http.proxy http://127.0.0.1:1 && git remote set-url origin https://github.com/someone/private.git", g.at("live"));
+  expect((await g.add()).code).toBe(0); expect(g.read("known")).toContain("--repo someone/private"); expect(g.read("known")).not.toContain("write");
 });

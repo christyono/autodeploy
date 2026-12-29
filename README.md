@@ -12,25 +12,42 @@ If the tests or the backup fail, the site isn't touched. It tries twice more, in
 
 The server only reaches out to GitHub, so there is no webhook to open up and no password to store.
 
-## Set up a server
+## Set it up
 
-It needs Linux with systemd, git, curl, python3, and `sudo` that works without a password. Once per server, however many sites it runs:
+Tell Claude, on the machine the site runs on:
 
-```bash
-git clone https://github.com/christyono/autodeploy.git ~/autodeploy
-```
+> Set up https://github.com/christyono/autodeploy for this site.
 
-Then once per site, for a site that is already installed and running from a git clone:
+Or run it yourself, in the site's folder:
 
 ```bash
-~/autodeploy/autodeploy add ~/my-site
+[ -d ~/autodeploy ] || git clone https://github.com/christyono/autodeploy.git ~/autodeploy; ~/autodeploy/autodeploy add
 ```
 
-It installs the newest version once right away, to check that every step works on this server. After that it waits for pushes to the branch that folder is on. The folder has to be able to `git fetch` by itself, so a private repository needs a [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys). Read-only is enough.
+There is nothing to write first. It looks at the service that runs the site and finds out what to install, build, test, back up and restart, and which address to check. It shows you what it found and installs the newest version once, to prove that every step works. From then on it waits for pushes to the branch the folder is on.
 
-## Add the settings to a site
+If GitHub doesn't let the machine read a private repository, it makes a key for just that repository. It adds the key itself if `gh` is signed in there, and otherwise prints the key and the page to add it on.
 
-Put a file called `autodeploy.conf` at the top of the site's repository:
+The machine needs Linux with systemd, git, curl, python3, and `sudo` that works without a password.
+
+### For Claude
+
+You do the whole setup. Don't hand the steps to the person.
+
+1. The site has to run from a git clone, on its branch, with everything pushed. If it runs from copied files, make a clone and move the settings and the database over. Stop the site while you move the database, and keep the old folder until the new one works.
+2. It has to be a systemd service that starts with the machine and answers on a port. If it isn't, make one. Give it an address like `/healthz` that answers only when the site works, including its database.
+3. If it has no tests, write a few for what must not break. Without tests, a version that starts but does the wrong thing still goes live.
+4. Run the command above. If it stops, it says what is missing: fix that and run it again.
+5. Read what it found. If something is wrong or missing, such as a database that isn't SQLite or an extra step after installing, write an `autodeploy.conf` as described below, push it, and run the command again.
+6. You're done when it prints "Done". Tell the person that pushing to that branch is now a release.
+
+Ask the person only for what you can't do yourself, such as adding the key on GitHub.
+
+## Change the settings
+
+What it found is in `~/.local/state/autodeploy/<site>/settings` on the machine, and you can change it there. To start over, run `autodeploy remove <site>` and add the site again.
+
+A site can also bring its own settings, in a file called `autodeploy.conf` at the top of its repository. That one goes first:
 
 ```bash
 name=my-site
@@ -46,8 +63,8 @@ health=http://127.0.0.1:3000/healthz
 | `install` | Installs and restarts the site. It runs for every update, and again to put the previous version back, so it must be safe to repeat. |
 | `health` | An address on the server that answers only when the site works. |
 | `test` | Optional. Runs in a fresh copy without your data or settings. |
-| `backup` | Optional, but use it if there is a database. It runs with the version that is live. |
-| `database` | Optional. An SQLite file. If a version that failed changed its tables, `autodeploy status` warns you. |
+| `backup` | Optional. Runs with the version that is live. Without it, the files in `database` are copied to `~/autodeploy-backups`, and the newest five copies are kept. |
+| `database` | Optional. An SQLite file, or several with one on each line. If a version that failed changed the tables, `autodeploy status` warns you. |
 | `folder` | Optional. The folder the commands run in, if that isn't the top one. |
 
 The file is bash and is read at the top of the live folder, so a setting can look something up: `port="$(sed -n 's/^PORT=//p' .env)"`.
@@ -77,4 +94,4 @@ To go back to an older version, `git revert` and push.
 
 ## Working on it
 
-`bun test` runs every way an update can go wrong, with real git repositories and a pretend site. `test/systemd.sh` runs the real services, in CI.
+`bun test` runs every way an update can go wrong, with real git repositories and a pretend site. `test/systemd.sh` and `test/setup.sh` run the real services, in CI.

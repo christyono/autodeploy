@@ -2,15 +2,16 @@
 # Keeps sites on this machine on the newest version of their git branch.
 # Once a minute, for each site: is there a new commit? Test it in a separate copy, back up, install it, and check that
 # the site answers. If it doesn't, put the previous version back and leave that commit alone.
-# README.md explains the settings file each site needs, autodeploy.conf.
+# README.md explains the settings. A site can bring its own in autodeploy.conf; otherwise `add` works them out.
 set -euo pipefail
 
 sites="${AUTODEPLOY_STATE:-$HOME/.local/state/autodeploy}" # one folder per site, with what is known about it
+copies="${AUTODEPLOY_BACKUPS:-$HOME/autodeploy-backups}" # databases of sites that have no backup command of their own
 tries=3 # for anything that fails before the site is touched, because the network or a shaky test may be to blame
 
 usage() {
   cat <<'TEXT'
-autodeploy add <folder>     Keep the site in this git folder up to date with its branch
+autodeploy add [folder]     Keep the site in this git folder up to date with its branch
 autodeploy status           What is live, and what was skipped and why
 autodeploy log <site>       Everything the last update printed
 autodeploy retry <site>     Try a skipped commit again
@@ -49,6 +50,33 @@ step() { # <checkout> <settings> <name> <time limit>
   ( cd "$1/$(setting "$2" folder)" && limit "$4" bash -o pipefail -c "$command" ) >> "$here/log" 2>&1 </dev/null 9>&-
 }
 
+# The settings that belong to a commit: the ones it brings itself, or else the ones `add` worked out here.
+settings_of() { # <commit> <file to write>
+  git -C "$dir" show "$1:autodeploy.conf" > "$2" 2>/dev/null || cp "$here/settings" "$2" 2>/dev/null
+}
+
+# The site's own backup command, or else a copy of its SQLite databases. The newest five copies are kept.
+back_up() { # <settings>
+  local files into old
+  files="$(setting "$1" database)"
+  if [[ -n "$(setting "$1" backup)" ]]; then step "$dir" "$1" backup 20m; return; fi
+  [[ -n "$files" ]] || return 0
+  into="$copies/$site/$(date '+%Y-%m-%d-%H%M%S')"
+  printf '\n== backup: %s\n' "$into" >> "$here/log"
+  ( umask 077; mkdir -p "$into" && cd "$dir/$(setting "$1" folder)" && limit 20m python3 - "$files" "$into" <<'PY'
+import os, sqlite3, sys, urllib.parse
+for n, file in enumerate(sys.argv[1].splitlines()):
+    path = os.path.join(sys.argv[2], (f"{n}-" if n else "") + os.path.basename(file))
+    live = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(file)) + "?mode=ro", uri=True, timeout=30)
+    copy = sqlite3.connect(path)
+    live.backup(copy)
+    if copy.execute("pragma integrity_check").fetchone()[0] != "ok": sys.exit(f"The copy of {file} is damaged.")
+    copy.close()
+PY
+  ) >> "$here/log" 2>&1 9>&- || { rm -rf "$into"; return 1; }
+  for old in $(cd "$copies/$site" && printf '%s\n' */ | sort -r | tail -n +6); do rm -rf "${copies:?}/$site/${old%/}"; done
+}
+
 # Answers twice, a few seconds apart, so a site that starts and then falls over doesn't pass.
 healthy() { # <settings>
   local url end; url="$(setting "$1" health)"; end=$((SECONDS + ${AUTODEPLOY_WAIT:-60}))
@@ -67,8 +95,10 @@ tables() { # <settings>
   [[ -n "$file" ]] || return 0
   ( cd "$dir/$(setting "$1" folder)" && python3 - "$file" <<'PY'
 import hashlib, os, sqlite3, sys, urllib.parse
-db = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(sys.argv[1])) + "?mode=ro", uri=True, timeout=5)
-rows = db.execute("select type, name, sql from sqlite_master order by type, name").fetchall()
+rows = []
+for file in sys.argv[1].splitlines():
+    db = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(file)) + "?mode=ro", uri=True, timeout=5)
+    rows += db.execute("select type, name, sql from sqlite_master order by type, name").fetchall()
 print(hashlib.sha256(repr(rows).encode()).hexdigest())
 PY
   ) 2>> "$here/log" || true
@@ -87,6 +117,7 @@ failed() { # <commit> <count it as this many tries> <what happened>
   if (( count < tries )); then problem "$3 Trying again in a minute."; else problem "$3 Skipped until there is a newer commit. To try it again: autodeploy retry $site"; fi
   cat "$here/problem"
 }
+done_trying() { local commit count; [[ -f "$here/failed" ]] && read -r commit count < "$here/failed" && (( count >= tries )); }
 given_up() { local commit count; [[ -f "$here/failed" ]] && read -r commit count < "$here/failed" && [[ "$commit" == "$1" ]] && (( count >= tries )); }
 
 put_back() { git reset --quiet --hard "$1" >> "$here/log" 2>&1 && step "$dir" "$here/old.conf" install 20m && healthy "$here/old.conf"; }
@@ -134,9 +165,9 @@ run() {
 
   if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then stuck "Files in $dir were changed on this machine, so updates are on hold. See them: git -C $dir status"; return 1; fi
   if ! git merge-base --is-ancestor HEAD "$new"; then stuck "$dir has commits that aren't on GitHub's $branch, so updates are on hold. Push them, or see them: git -C $dir log origin/$branch..HEAD"; return 1; fi
-  if ! git show "$new:autodeploy.conf" > "$here/new.conf" 2>/dev/null; then stuck "There is no autodeploy.conf on $branch, so updates are on hold."; return 1; fi
+  if ! settings_of "$new" "$here/new.conf"; then stuck "There is no autodeploy.conf on $branch, so updates are on hold. To have the settings worked out here: autodeploy add $dir"; return 1; fi
   # Going back uses the settings that belong to the version going back to.
-  git show "$live:autodeploy.conf" > "$here/old.conf" 2>/dev/null || cp "$here/new.conf" "$here/old.conf"
+  settings_of "$live" "$here/old.conf" || cp "$here/new.conf" "$here/old.conf"
 
   echo "New version: $(short "$new")"
   printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M')" "$(short "$new")" > "$here/log"
@@ -151,7 +182,7 @@ run() {
   clear_copy
   if [[ -z "$tested" ]]; then failed "$new" 1 "$(short "$new") was not installed, because its tests failed."; return 1; fi
 
-  if ! step "$dir" "$here/old.conf" backup 20m; then failed "$new" 1 "$(short "$new") was not installed, because the backup failed."; return 1; fi
+  if ! back_up "$here/old.conf"; then failed "$new" 1 "$(short "$new") was not installed, because the backup failed."; return 1; fi
 
   before="$(tables "$here/old.conf")"
   echo "$live $new $before" > "$here/switching"
@@ -182,17 +213,135 @@ watch() {
   while true; do "$self" run "$site" || true; sleep "${AUTODEPLOY_EVERY:-60}"; done
 }
 
+# Gives this machine a key of its own that can read this one repository, for a folder that can't fetch.
+let_in() {
+  local url repo key ssh
+  url="$(git -C "$dir" remote get-url origin 2>/dev/null)" || die "$dir doesn't come from GitHub: it has no origin."
+  [[ "$url" =~ github\.com[:/]+([^/]+/[^/]+)$ ]] || die "Can't get $branch from where $dir came from. Check that this works there: git fetch"
+  repo="${BASH_REMATCH[1]%.git}"; key="$HOME/.ssh/autodeploy-${repo//\//-}"
+  mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+  [[ -f "$key" ]] || ssh-keygen -q -t ed25519 -N "" -C "autodeploy@$(hostname)" -f "$key"
+  # GitHub's own key, from https://api.github.com/meta, so nothing else can pose as it.
+  echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$key.github"
+  ssh="ssh -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='$key.github'"
+  if ! GIT_SSH_COMMAND="$ssh" git ls-remote -q "git@github.com:$repo.git" >/dev/null 2>&1; then
+    # Where the gh command is signed in, it can add the key by itself.
+    if ! { command -v gh >/dev/null && gh repo deploy-key add "$key.pub" --repo "$repo" --title "$(hostname)" >/dev/null 2>&1 &&
+      GIT_SSH_COMMAND="$ssh" git ls-remote -q "git@github.com:$repo.git" >/dev/null 2>&1; }; then
+      die "GitHub doesn't let this machine read $repo yet. Add this key, without write access, then run this again.
+
+  Where: https://github.com/$repo/settings/keys/new
+  Title: $(hostname)
+  Key:   $(cat "$key.pub")
+
+If the key is there already, check that this machine is online."
+    fi
+  fi
+  git -C "$dir" config core.sshCommand "$ssh"
+  git -C "$dir" remote set-url origin "git@github.com:$repo.git"
+  echo "This machine now reads $repo with its own key, $key."
+}
+
+# What package.json says, as words: build, test, needs.
+package() { # <folder>
+  python3 - "$1/package.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1])); scripts = p.get("scripts", {})
+if scripts.get("build"): print("build")
+if scripts.get("test") and "no test specified" not in scripts["test"]: print("test")
+if p.get("dependencies") or p.get("devDependencies"): print("needs")
+PY
+}
+
+# Works out the settings of a site that brings none, from the service that runs it.
+find_settings() { # <file to write>
+  local unit where services="" main="" folder="" url="" pids port path files="" file own="$1" sudo="sudo " tool="" has="" install="" tests="" name
+  [[ -z "${AUTODEPLOY_NO_SERVICE:-}" && -d /run/systemd/system ]] || die "There is no autodeploy.conf on $branch, and working the settings out needs a Linux machine with systemd. README.md shows how to write one."
+  [[ "$(id -u)" != 0 ]] || sudo=""
+
+  for unit in $(systemctl list-units --type=service --state=running --plain --no-legend | awk '{ print $1 }'); do
+    [[ "$unit" != autodeploy-* ]] || continue
+    where="$(systemctl show "$unit" -p WorkingDirectory --value)"; where="${where#[-!]}"
+    if [[ -n "$where" ]]; then where="$(readlink -f "$where" || true)"; fi
+    if [[ "$where/" != "$dir/"* ]]; then
+      # It may run a file in the folder without working there.
+      [[ "$(systemctl show "$unit" -p ExecStart --value)" == *"$dir/"* ]] || continue
+      where="$dir"
+    fi
+    services="$services $unit"
+    [[ -n "$main" ]] || { main="$unit"; folder="${where#"$dir"}"; }
+    pids="$(cat "/sys/fs/cgroup$(systemctl show "$unit" -p ControlGroup --value)/cgroup.procs" 2>/dev/null || systemctl show "$unit" -p MainPID --value)"
+    # The first address that answers belongs to the site itself. Other services may be helpers without one.
+    if [[ -z "$url" ]]; then
+      for port in $(as_root ss -Hltnp | grep -E "pid=($(tr '\n' '|' <<<"$pids" | sed 's/|*$//'))," | awk '{ sub(/.*:/, "", $4); print $4 }' | sort -nu); do
+        for path in /healthz /health /api/health /; do
+          if curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$port$path" 2>/dev/null; then url="http://127.0.0.1:$port$path"; main="$unit"; folder="${where#"$dir"}"; break 2; fi
+        done
+      done
+    fi
+    for file in $(for port in $pids; do as_root find "/proc/$port/fd" -type l -exec readlink {} + 2>/dev/null; done | grep '^/' | grep -v '^/proc/' | sort -u); do
+      if [[ "$(as_root head -c 15 "$file" 2>/dev/null | tr -d '\0')" == "SQLite format 3" ]]; then files="$files$file"$'\n'; fi
+    done
+  done
+  services="${services# }"; folder="${folder#/}"
+  [[ -n "$services" ]] || die "No running systemd service uses $dir, so there is nothing to restart after an update. Make the site a service that starts with the machine, then run this again."
+  [[ -n "$url" ]] || die "$services runs, but doesn't answer on any port of this machine. Get that working first, or write an autodeploy.conf. README.md shows how."
+  # A database that is only open while it's used.
+  files="$(printf '%s' "$files" | sort -u)"
+  if [[ -z "$files" ]]; then
+    files="$(find "$dir" \( -name node_modules -o -name .git -o -name '*backup*' \) -prune -o -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -size +0 -print | sort)"
+  fi
+
+  where="$dir${folder:+/$folder}"
+  if [[ -f "$where/package.json" ]]; then
+    has=" $(package "$where" | tr '\n' ' ')"
+    if [[ -f "$where/bun.lock" || -f "$where/bun.lockb" ]]; then tool=bun; install="bun install --frozen-lockfile"
+    elif [[ -f "$where/pnpm-lock.yaml" ]]; then tool=pnpm; install="pnpm install --frozen-lockfile"
+    elif [[ -f "$where/yarn.lock" ]]; then tool=yarn; install="yarn install --immutable"
+    elif [[ -f "$where/package-lock.json" ]]; then tool=npm; install="npm ci"
+    elif [[ "$has" == *" needs "* ]]; then die "$where has a package.json without a lock file, so an update could install other versions than you tested. Commit the lock file, then run this again."
+    elif command -v bun >/dev/null; then tool=bun; else tool=npm; fi
+    if [[ "$has" == *" test "* ]]; then tests="$tool run test"
+    elif [[ "$tool" == bun ]] && git -C "$where" ls-files | grep -qE '[._](test|spec)\.[cm]?[jt]sx?$'; then tests="bun test"; fi
+    if [[ -n "$tests" && -n "$install" ]]; then tests="$install && $tests"; fi
+    if [[ "$has" == *" build "* ]]; then install="${install:+$install && }$tool run build"; fi
+  else
+    for file in go.mod Cargo.toml requirements.txt pyproject.toml Gemfile composer.json; do
+      [[ ! -f "$where/$file" ]] || die "$where has a $file, and how to install that isn't something this can work out. Write an autodeploy.conf. README.md shows how."
+    done
+  fi
+  install="${install:+$install && }${sudo}systemctl restart $services"
+
+  name="$(basename "$(git -C "$dir" remote get-url origin)" .git | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+  {
+    echo "# Worked out by \"autodeploy add\". You can change it here. An autodeploy.conf in the site's repository goes before this."
+    printf '%s=%q\n' name "$name" folder "$folder" test "$tests" install "$install" health "$url" database "$files"
+  } > "$own"
+  echo "This is what I found about $name:"
+  printf '  %-9s %s\n' Install: "$install" Check: "$url" Tests: "${tests:-none found, so only a version that fails to start or answer is stopped}"
+  printf '  %-9s %s\n' Backup: "$(if [[ -n "$files" ]]; then echo "${files//$'\n'/, } before each update, to $copies/$name"; else echo "no SQLite database found. If the site has another kind, add a backup command"; fi)"
+}
+
 add() {
-  local wrong branch
-  [[ -n "${1:-}" ]] || die "Usage: autodeploy add <folder>"
-  dir="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || die "$1 isn't a git folder."
+  local wrong branch found=""
+  dir="$(git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null)" || die "${1:-This folder} isn't a git folder. The site has to run from a git clone."
   [[ -O "$dir" ]] || die "$dir belongs to another user. Run this as that user, without sudo."
   branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD)" || die "$dir isn't on a branch. Run there: git checkout main"
-  git -C "$dir" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || die "GitHub didn't let this machine in, or can't be reached. It needs a deploy key for this repository."
+  if [[ -d "$HOME/.bun/bin" && ":$PATH:" != *":$HOME/.bun/bin:"* ]]; then PATH="$HOME/.bun/bin:$PATH"; fi # not set in every kind of shell
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null; then
+    let_in
+    git -C "$dir" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || die "There is no $branch on GitHub yet. Push it first."
+  fi
+
+  if [[ -z "${AUTODEPLOY_NO_SERVICE:-}" ]]; then
+    [[ -d /run/systemd/system ]] || die "This needs a Linux machine with systemd."
+    # Nobody is there to type a password when an update comes in. -k forgets one typed a moment ago.
+    if [[ "$(id -u)" != 0 ]]; then sudo -k; sudo -n true 2>/dev/null || die "Updates run on their own, so sudo has to work without a password for $(id -un)."; fi
+  fi
 
   # The settings may be on GitHub already, and not here yet.
   conf="$(mktemp)"; trap 'rm -f "$conf"' EXIT # not local, because this runs after the function has ended
-  git -C "$dir" show "origin/$branch:autodeploy.conf" > "$conf" 2>/dev/null || die "There is no autodeploy.conf on $branch. Add one and push it first. README.md shows how."
+  if ! git -C "$dir" show "origin/$branch:autodeploy.conf" > "$conf" 2>/dev/null; then found=1; find_settings "$conf"; fi
   wrong="$(check_settings "$conf")"; [[ -z "$wrong" ]] || die "$wrong"
   site="$(setting "$conf" name)"; here="$sites/$site"
   if [[ -f "$here/dir" && "$(cat "$here/dir")" != "$dir" ]]; then die "There already is a site called $site, in $(cat "$here/dir")."; fi
@@ -201,16 +350,13 @@ add() {
   [[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]] || die "Files in $dir were changed on this machine. Undo or push those changes first. See them: git -C $dir status"
   curl -fsS --max-time 10 -o /dev/null "$(setting "$conf" health)" || die "The site doesn't answer at $(setting "$conf" health). Get it running first, so there is a good version to go back to."
 
-  if [[ -z "${AUTODEPLOY_NO_SERVICE:-}" ]]; then
-    [[ -d /run/systemd/system ]] || die "This needs a Linux machine with systemd."
-    # Nobody is there to type a password when an update comes in. -k forgets one typed a moment ago.
-    if [[ "$(id -u)" != 0 ]]; then sudo -k; sudo -n true 2>/dev/null || die "Updates run on their own, so sudo has to work without a password for $(id -un)."; fi
-  fi
-
   mkdir -p "$here"; chmod 700 "$sites" "$here"
+  # Settings from an earlier time stay, because someone may have changed them. To start over: autodeploy remove.
+  if [[ -n "$found" && -f "$here/settings" ]]; then echo "Keeping the settings that were already in $here/settings."; elif [[ -n "$found" ]]; then cp "$conf" "$here/settings"; echo "To change any of it: $here/settings"; fi
   echo "$dir" > "$here/dir"
   # What runs may be older than what is in the folder. So the first time, it's all done once even if there is nothing new.
   if [[ ! -f "$here/live" ]]; then touch "$here/first"; git -C "$dir" rev-parse HEAD > "$here/live"; fi
+  if [[ -f "$here/first" ]]; then rm -f "$here/failed" "$here/problem" "$here/offline"; fi # adding it again is also trying again
   if [[ -n "${AUTODEPLOY_NO_SERVICE:-}" ]]; then return 0; fi
 
   as_root tee "/etc/systemd/system/autodeploy-$site.service" >/dev/null <<UNIT
@@ -233,8 +379,19 @@ UNIT
   as_root systemctl daemon-reload
   as_root systemctl enable --quiet "autodeploy-$site"
   as_root systemctl restart "autodeploy-$site"
-  echo "Done. It installs the newest version now, to check that every step works here. After that, each push to $branch goes live by itself, if its tests pass."
-  echo "To see how it's going: autodeploy status"
+  first_install
+}
+
+# Waits for the first install, so whoever adds a site knows that every step works on this machine.
+first_install() {
+  local end=$((SECONDS + 3600))
+  echo "Installing the newest version once, to check that every step works here. This can take some minutes. It goes on if you stop waiting."
+  while [[ -f "$here/first" ]] && (( SECONDS < end )); do
+    if done_trying || [[ -f "$here/offline" || ( -f "$here/problem" && ! -f "$here/failed" ) ]]; then status || true; die "$site isn't set up yet. Fix what it says above, and push it if it's in the code."; fi
+    sleep 2
+  done
+  status || true
+  if [[ ! -f "$here/first" ]]; then echo "Done. From now on, each push to $branch goes live here by itself, if its tests pass."; fi
 }
 
 status() {

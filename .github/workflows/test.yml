@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
-      - run: shellcheck --severity=warning autodeploy test/systemd.sh
+      - run: shellcheck --severity=warning autodeploy test/systemd.sh test/setup.sh
       - run: bun test
   systemd:
     runs-on: ubuntu-latest
@@ -17,3 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: bash test/systemd.sh
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: bash test/setup.sh
